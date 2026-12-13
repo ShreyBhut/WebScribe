@@ -3,6 +3,54 @@ import { collection, getDocs, doc, deleteDoc } from 'firebase/firestore/lite';
 import { db } from './firebase';
 import './App.css';
 
+const loadPagesFromFirestore = async () => {
+  const querySnapshot = await getDocs(collection(db, 'pages'));
+  const fetchedPages = [];
+  querySnapshot.forEach((docSnap) => {
+    const data = docSnap.data();
+    const docId = docSnap.id;
+    let decodedUrl;
+    try {
+      decodedUrl = decodeURIComponent(docId);
+    } catch {
+      decodedUrl = docId;
+    }
+
+    // Check if there are any actual annotations
+    let strokesCount = 0;
+    if (data.strokes) {
+      const uniqueIds = new Set();
+      let legacyCount = 0;
+      data.strokes.forEach((stroke) => {
+        if (stroke.id) {
+          uniqueIds.add(stroke.id);
+        } else {
+          legacyCount++;
+        }
+      });
+      strokesCount = uniqueIds.size + legacyCount;
+    }
+    const notesCount = data.notes?.length || 0;
+    const highlightsCount = data.highlights?.length || 0;
+
+    if (strokesCount > 0 || notesCount > 0 || highlightsCount > 0) {
+      fetchedPages.push({
+        id: docId,
+        url: decodedUrl,
+        title: data.title || decodedUrl,
+        updatedAt: data.updatedAt || Date.now(),
+        strokesCount,
+        notesCount,
+        highlightsCount
+      });
+    }
+  });
+
+  // Sort by updatedAt descending (newest first)
+  fetchedPages.sort((a, b) => b.updatedAt - a.updatedAt);
+  return fetchedPages;
+};
+
 function App() {
   const [isActive, setIsActive] = useState(true);
   const [pages, setPages] = useState([]);
@@ -10,69 +58,14 @@ function App() {
   const [error, setError] = useState(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState(null);
-
-  // Load the saved state when the popup opens
-  useEffect(() => {
-    /* global chrome */
-    if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
-      chrome.storage.local.get(['webScribeActive'], (result) => {
-        if (result.webScribeActive !== undefined) {
-          setIsActive(result.webScribeActive);
-        }
-      });
-    }
-    
-    fetchPages();
-  }, []);
+  const [now, setNow] = useState(() => Date.now());
 
   const fetchPages = async () => {
     try {
       setLoading(true);
       setError(null);
-      const querySnapshot = await getDocs(collection(db, 'pages'));
-      const fetchedPages = [];
-      querySnapshot.forEach((docSnap) => {
-        const data = docSnap.data();
-        const docId = docSnap.id;
-        let decodedUrl = '';
-        try {
-          decodedUrl = decodeURIComponent(docId);
-        } catch (e) {
-          decodedUrl = docId;
-        }
-
-        // Check if there are any actual annotations
-        let strokesCount = 0;
-        if (data.strokes) {
-          const uniqueIds = new Set();
-          let legacyCount = 0;
-          data.strokes.forEach((stroke) => {
-            if (stroke.id) {
-              uniqueIds.add(stroke.id);
-            } else {
-              legacyCount++;
-            }
-          });
-          strokesCount = uniqueIds.size + legacyCount;
-        }
-        const notesCount = data.notes?.length || 0;
-        const highlightsCount = data.highlights?.length || 0;
-
-        if (strokesCount > 0 || notesCount > 0 || highlightsCount > 0) {
-          fetchedPages.push({
-            id: docId,
-            url: decodedUrl,
-            title: data.title || decodedUrl,
-            updatedAt: data.updatedAt || Date.now(),
-            strokesCount,
-            notesCount,
-            highlightsCount
-          });
-        }
-      });
-
-      // Sort by updatedAt descending (newest first)
-      fetchedPages.sort((a, b) => b.updatedAt - a.updatedAt);
+      const fetchedPages = await loadPagesFromFirestore();
+      setNow(Date.now());
       setPages(fetchedPages);
     } catch (err) {
       console.error('WebScribe Fetch Error:', err);
@@ -81,6 +74,39 @@ function App() {
       setLoading(false);
     }
   };
+
+  // Load the saved state when the popup opens
+  useEffect(() => {
+    let cancelled = false;
+
+    if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+      chrome.storage.local.get(['webScribeActive'], (result) => {
+        if (!cancelled && result.webScribeActive !== undefined) {
+          setIsActive(result.webScribeActive);
+        }
+      });
+    }
+
+    loadPagesFromFirestore()
+      .then((fetchedPages) => {
+        if (!cancelled) {
+          setNow(Date.now());
+          setPages(fetchedPages);
+          setError(null);
+        }
+      })
+      .catch((err) => {
+        console.error('WebScribe Fetch Error:', err);
+        if (!cancelled) setError('Failed to sync with Firebase.');
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const toggleSwitch = () => {
     const newState = !isActive;
@@ -95,7 +121,7 @@ function App() {
     if (typeof chrome !== 'undefined' && chrome.tabs && chrome.tabs.query) {
       chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
         if (tabs[0]?.id) {
-          chrome.tabs.sendMessage(tabs[0].id, { action: 'toggle_extension', isActive: newState });
+          chrome.tabs.sendMessage(tabs[0].id, { action: 'toggle_extension', isActive: newState }).catch(() => {});
         }
       });
     }
@@ -115,7 +141,6 @@ function App() {
 
   const handleLinkClick = (url, e) => {
     e.preventDefault();
-    /* global chrome */
     if (typeof chrome !== 'undefined' && chrome.tabs && chrome.tabs.create) {
       chrome.tabs.create({ url });
     } else {
@@ -125,7 +150,7 @@ function App() {
 
   const formatTimeAgo = (timestamp) => {
     if (!timestamp) return '';
-    const seconds = Math.floor((Date.now() - timestamp) / 1000);
+    const seconds = Math.floor((now - timestamp) / 1000);
     if (seconds < 60) return 'Just now';
     const minutes = Math.floor(seconds / 60);
     if (minutes < 60) return `${minutes}m ago`;

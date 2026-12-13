@@ -20,11 +20,9 @@
   },
   "permissions": [
     "activeTab",
-    "storage",
-    "scripting"
+    "storage"
   ],
   "host_permissions": [
-    "https://*.firebaseio.com/*",
     "https://*.googleapis.com/*"
   ],
   "content_scripts": [

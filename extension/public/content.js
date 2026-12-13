@@ -520,7 +520,7 @@ const getLaserColors = (hex) => {
     return { glow: '#555555', core: '#000000' };
   }
 
-  let glowColor = '#FF073A';
+  let glowColor;
   if (r > g && r > b) {
     if (g > 80) glowColor = '#FF5F00'; // Neon Orange
     else glowColor = '#FF073A'; // Neon Red
@@ -1037,13 +1037,30 @@ canvas.addEventListener('mouseleave', () => {
     }
     isDrawingCanvas = false;
     if (!laserAnimRunning) { laserAnimRunning = true; requestAnimationFrame(laserLoop); }
+  } else if (isDrawingShape && currentStroke) {
+    strokes.push(currentStroke);
+    currentStroke = null;
+    isDrawingShape = false;
+    redrawCanvas();
+    actionHistory.push({ type: 'canvas', previousStrokes: snapshotBeforeDraw, currentStrokes: JSON.parse(JSON.stringify(strokes)) });
+    redoHistory = [];
+    triggerAutoSave();
   } else if (isDrawingCanvas) {
-    if (currentStroke) {
+    if (currentStroke && currentTool !== 'eraser-normal') {
       strokes.push(currentStroke);
-      currentStroke = null;
     }
+    currentStroke = null;
     isDrawingCanvas = false;
     redrawCanvas();
+    if (['pen', 'eraser-normal'].includes(currentTool)) {
+      actionHistory.push({ type: 'canvas', previousStrokes: snapshotBeforeDraw, currentStrokes: JSON.parse(JSON.stringify(strokes)) });
+      redoHistory = [];
+      triggerAutoSave();
+    }
+  } else if (currentTool === 'eraser-stroke' && strokes.length !== snapshotBeforeDraw.length) {
+    actionHistory.push({ type: 'canvas', previousStrokes: snapshotBeforeDraw, currentStrokes: JSON.parse(JSON.stringify(strokes)) });
+    redoHistory = [];
+    triggerAutoSave();
   }
 });
 
@@ -1135,7 +1152,7 @@ const getUniqueSelector = (el) => {
     let tag = el.nodeName.toLowerCase();
     let sibling = el;
     let nth = 1;
-    while (sibling = sibling.previousElementSibling) {
+    while ((sibling = sibling.previousElementSibling)) {
       if (sibling.classList.contains('ws-highlight')) {
         continue;
       }
@@ -1183,7 +1200,7 @@ document.addEventListener('mouseup', () => {
         actionHistory.push({ type: 'highlight', element: span });
         redoHistory = []; // Wipe redo stack when a new action is performed
         triggerAutoSave();
-      } catch (er) { console.warn("WebScribe: Text structure too complex to highlight."); }
+      } catch { console.warn("WebScribe: Text structure too complex to highlight."); }
       selection.removeAllRanges();
     }
   }
@@ -1209,58 +1226,80 @@ canvas.addEventListener('mousemove', (e) => {
 });
 
 // --- STICKY NOTES ---
+let draggedNoteState = null;
+
+document.addEventListener('mousemove', (ev) => {
+  if (!draggedNoteState) return;
+  const dx = ev.clientX - draggedNoteState.startX;
+  const dy = ev.clientY - draggedNoteState.startY;
+  if (Math.abs(dx) > 2 || Math.abs(dy) > 2) draggedNoteState.moved = true;
+  draggedNoteState.note.style.left = draggedNoteState.startLeft + dx + 'px';
+  draggedNoteState.note.style.top = draggedNoteState.startTop + dy + 'px';
+});
+
+document.addEventListener('mouseup', () => {
+  if (!draggedNoteState) return;
+  const { moved } = draggedNoteState;
+  draggedNoteState = null;
+  if (moved) triggerAutoSave();
+});
+
+const createStickyNote = ({ left, top, color, text = '' }) => {
+  const note = document.createElement('div');
+  note.className = 'ws-sticky-note';
+  note.style.left = left;
+  note.style.top = top;
+
+  const header = document.createElement('div');
+  header.className = 'ws-note-header';
+  header.style.backgroundColor = color;
+
+  const closeBtn = document.createElement('div');
+  closeBtn.className = 'ws-note-close';
+  closeBtn.textContent = '✖';
+  closeBtn.addEventListener('click', () => {
+    note.remove();
+    triggerAutoSave();
+  });
+
+  header.appendChild(closeBtn);
+  header.addEventListener('mousedown', (ev) => {
+    if (ev.target.closest('.ws-note-close')) return;
+    draggedNoteState = {
+      note,
+      startX: ev.clientX,
+      startY: ev.clientY,
+      startLeft: parseInt(note.style.left || 0, 10),
+      startTop: parseInt(note.style.top || 0, 10),
+      moved: false
+    };
+    ev.preventDefault();
+  });
+
+  const textArea = document.createElement('textarea');
+  textArea.className = 'ws-note-body';
+  textArea.placeholder = 'Type a note...';
+  textArea.value = text;
+
+  note.appendChild(header);
+  note.appendChild(textArea);
+  document.body.appendChild(note);
+  return note;
+};
+
 document.addEventListener('click', (e) => {
   if (currentTool === 'note') {
     if (e.target.closest('#ws-wrapper') || e.target.closest('.ws-sticky-note') || e.target.closest('.ws-modal-overlay')) return;
 
-    const note = document.createElement('div');
-    note.className = 'ws-sticky-note';
-    note.style.left = e.pageX + 'px';
-    note.style.top = e.pageY + 'px';
-
-    const header = document.createElement('div');
-    header.className = 'ws-note-header';
-    header.style.backgroundColor = currentColor;
-
-    const closeBtn = document.createElement('div');
-    closeBtn.className = 'ws-note-close';
-    closeBtn.innerHTML = '✖';
-    closeBtn.addEventListener('click', () => {
-      note.remove();
-      triggerAutoSave();
+    const note = createStickyNote({
+      left: e.pageX + 'px',
+      top: e.pageY + 'px',
+      color: currentColor
     });
-
-    header.appendChild(closeBtn);
-
-    const textArea = document.createElement('textarea');
-    textArea.className = 'ws-note-body';
-    textArea.placeholder = 'Type a note...';
-
-    note.appendChild(header);
-    note.appendChild(textArea);
-    document.body.appendChild(note);
 
     actionHistory.push({ type: 'note', element: note });
     redoHistory = []; // Wipe redo stack when a new action is performed
-
-    let isDraggingNote = false;
-    let nStartX, nStartY, nStartLeft, nStartTop;
-
-    header.addEventListener('mousedown', (ev) => {
-      isDraggingNote = true;
-      nStartX = ev.clientX; nStartY = ev.clientY;
-      nStartLeft = parseInt(note.style.left || 0, 10); nStartTop = parseInt(note.style.top || 0, 10);
-      ev.preventDefault();
-    });
-
-    const doNoteDrag = (ev) => {
-      if (!isDraggingNote) return;
-      note.style.left = nStartLeft + (ev.clientX - nStartX) + 'px';
-      note.style.top = nStartTop + (ev.clientY - nStartY) + 'px';
-    };
-    const stopNoteDrag = () => { isDraggingNote = false; };
-    document.addEventListener('mousemove', doNoteDrag);
-    document.addEventListener('mouseup', stopNoteDrag);
+    triggerAutoSave();
 
     currentTool = 'cursor'; updateActiveButton(); updateCanvasInteractivity();
   }
@@ -1288,7 +1327,7 @@ const applyMasterState = (isActive) => {
   }
 };
 
-chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((request) => {
   if (request.action === 'toggle_extension') {
     applyMasterState(request.isActive);
   }
@@ -1411,30 +1450,12 @@ const loadSavedData = () => {
       // 2. Restore Sticky Notes
       if (savedData.notes && savedData.notes.length > 0) {
         savedData.notes.forEach(noteData => {
-          // Recreate the exact HTML structure of your notes
-          const noteEl = document.createElement('div');
-          noteEl.className = 'ws-sticky-note';
-          noteEl.style.position = 'absolute';
-          noteEl.style.left = noteData.left;
-          noteEl.style.top = noteData.top;
-
-          noteEl.innerHTML = `
-            <div class="ws-note-header" style="background-color: ${noteData.color};">
-              <span class="ws-close-btn">&times;</span>
-            </div>
-            <textarea class="ws-note-body">${noteData.text}</textarea>
-          `;
-
-          // Re-attach the delete button logic for these loaded notes
-          noteEl.querySelector('.ws-close-btn').addEventListener('click', () => {
-            noteEl.remove();
-            triggerAutoSave(); // Save the deletion to the cloud!
+          createStickyNote({
+            left: noteData.left,
+            top: noteData.top,
+            color: noteData.color,
+            text: noteData.text || ''
           });
-
-          // Re-attach the auto-save trigger for when you edit a loaded note
-          noteEl.querySelector('.ws-note-body').addEventListener('focusout', triggerAutoSave);
-
-          document.body.appendChild(noteEl);
         });
       }
 
